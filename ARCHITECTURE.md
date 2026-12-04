@@ -20,12 +20,12 @@ The initial execution target is **Node.js with local Git worktrees**. The model/
 1. Validate a versioned task card. Reject missing authorization, scope, base commit, or acceptance criteria.
 2. Create an implementation worktree at the exact base commit. The implementer works only there and returns a patch/change set.
 3. Harness validates the change set against scope, applies it, and records changed paths. Do not treat implementer-reported tests as verifier evidence.
-4. Capture the exact candidate as an immutable Git commit (or equivalent immutable Git object) derived from the pinned base. Record its commit and tree IDs. The candidate must not be modified after pinning.
+4. Capture the exact candidate as an immutable Git commit (or equivalent immutable Git object) derived from the pinned base. Record its commit and tree IDs. Name it `refs/verifier/<run-id>/attempt-<n>` immediately, before any verification command runs, so a rejected candidate remains inspectable after the run directory is gone. The candidate must not be modified after pinning.
 5. Create a **new detached verifier worktree** at the candidate commit. Assert it is a distinct canonical path, has no tracked or untracked changes before tests, and resolves to the recorded commit and tree IDs.
 6. Run only the task card's prescribed commands in the verifier worktree. Capture exact argv, working directory, timestamps, environment metadata (redacting secrets), stdout, stderr, and exit code. Do not accept a model summary in place of process output.
 7. Mark verification passed only if all required commands exit successfully, the candidate identity is unchanged, and the verifier worktree is clean afterward. Otherwise mark rejected and preserve failure evidence.
 8. Present the task card, patch, candidate identity, and verifier evidence to the operator. Stop pending explicit approval; no automatic commit to a lasting branch, merge, or deployment.
-9. Clean up temporary worktrees and refs in a `finally` path, while retaining the evidence record and immutable candidate object for the configured retention period.
+9. Clean up temporary worktrees in a `finally` path, while retaining the evidence record and immutable candidate object. Attempt refs are retained by default and released only by an explicit prune, which sweeps the run's whole namespace rather than the attempts that happened to record themselves — a verification can die between pinning a candidate and writing its record.
 
 ## Isolation boundary and limitations
 
@@ -44,6 +44,8 @@ Persist one machine-readable record per run containing:
 - verifier worktree path identity (avoid leaking sensitive absolute paths in exported records);
 - each exact test command, start/end time, stdout, stderr, exit code, and environment summary;
 - clean-worktree and immutable-candidate checks before and after execution;
+- the transition: operation set, replay verdict, per-step irredundance, and intent accounting;
+- the attempt: index, ref, preceding candidate, and the transition from that candidate;
 - findings, limitations, and operator decision/approval timestamp.
 
 Evidence is append-only from the harness perspective; never overwrite a failed run with a later successful run. Redact secrets and allow configuring output limits without discarding exit status or recording that truncation occurred.

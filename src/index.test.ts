@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { diffops, reproduces } from '../vendor/diffops/diffops.js';
 import { cleanupRun, prepareRun, type TaskCard, verifyRun } from './index.js';
 import { transitionInputs } from './transition.js';
+import { readAttempts } from './attempts.js';
 
 const execFile = promisify(execFileCallback);
 const temporary: string[] = [];
@@ -194,6 +195,76 @@ test('the prover rejects a step set that does not replay', async () => {
     tampered,
   );
   assert.equal(replay.reproduced, false);
+});
+
+test('a second attempt is pinned and compared with the first', async () => {
+  const { root, repo, card } = await fixture();
+  const git = (args: string[]) => execFile('git', args, { cwd: repo });
+  const prepared = await prepareRun(card, repo, path.join(root, 'work'));
+  const evidenceDir = path.join(root, 'evidence');
+
+  await writeFile(path.join(prepared.implementationPath, 'first.txt'), 'candidate one\n');
+  const first = await verifyRun(prepared.runDir, evidenceDir);
+  assert.equal(first.attempt.index, 1);
+  assert.equal(first.attempt.previous_candidate, null);
+  assert.equal(first.attempt.transition_from_previous, null);
+  const pinned = await git(['rev-parse', '--verify', first.attempt.ref]);
+  assert.equal(pinned.stdout.trim(), first.repository.candidate_commit);
+
+  await writeFile(path.join(prepared.implementationPath, 'first.txt'), 'candidate two\n');
+  const second = await verifyRun(prepared.runDir, evidenceDir);
+  assert.equal(second.attempt.index, 2);
+  assert.equal(second.attempt.previous_candidate, first.repository.candidate_commit);
+  assert.deepEqual(second.attempt.previous_findings, first.findings);
+  const fromPrevious = second.attempt.transition_from_previous;
+  assert.equal(fromPrevious?.proof.reproduction.reproduced, true);
+  assert.ok((fromPrevious?.operations.length ?? 0) > 0);
+
+  const persisted = JSON.parse(await readFile(path.join(evidenceDir, `${prepared.runId}.attempt-2.json`), 'utf8'));
+  assert.equal(persisted.attempt.index, 2);
+
+  const chain = await readAttempts(prepared.runDir);
+  assert.deepEqual(chain.map(attempt => attempt.index), [1, 2]);
+  assert.equal(chain[1]?.from_previous?.candidate, chain[0]?.candidate_commit);
+  assert.equal(chain[0]?.status, 'VERIFIED');
+  await cleanupRun(prepared.runDir);
+});
+
+test('cleanup keeps attempt refs unless pruning is asked for', async () => {
+  const { root, repo, card } = await fixture();
+  const git = (args: string[]) => execFile('git', args, { cwd: repo });
+  const evidenceDir = path.join(root, 'evidence');
+
+  const kept = await prepareRun(card, repo, path.join(root, 'work-keep'));
+  await writeFile(path.join(kept.implementationPath, 'first.txt'), 'candidate\n');
+  const keptEvidence = await verifyRun(kept.runDir, evidenceDir);
+  await cleanupRun(kept.runDir);
+  const surviving = await git(['rev-parse', '--verify', keptEvidence.attempt.ref]);
+  assert.equal(surviving.stdout.trim(), keptEvidence.repository.candidate_commit);
+  await git(['update-ref', '-d', keptEvidence.attempt.ref]);
+
+  const pruned = await prepareRun(card, repo, path.join(root, 'work-prune'));
+  await writeFile(path.join(pruned.implementationPath, 'first.txt'), 'candidate\n');
+  const prunedEvidence = await verifyRun(pruned.runDir, evidenceDir);
+  await cleanupRun(pruned.runDir, { prune: true });
+  await assert.rejects(git(['rev-parse', '--verify', prunedEvidence.attempt.ref]));
+});
+
+test('prune sweeps refs that no attempt record names', async () => {
+  const { root, repo, card } = await fixture();
+  const git = (args: string[]) => execFile('git', args, { cwd: repo });
+  const prepared = await prepareRun(card, repo, path.join(root, 'work'));
+  await writeFile(path.join(prepared.implementationPath, 'first.txt'), 'candidate\n');
+  const evidence = await verifyRun(prepared.runDir, path.join(root, 'evidence'));
+
+  // A verification that pinned a candidate and then died before writing its record: the ref
+  // exists, no attempt-2.json exists, and pruning by record would leave it behind.
+  const orphan = `refs/verifier/${prepared.runId}/attempt-2`;
+  await git(['update-ref', orphan, 'HEAD']);
+
+  await cleanupRun(prepared.runDir, { prune: true });
+  await assert.rejects(git(['rev-parse', '--verify', orphan]));
+  await assert.rejects(git(['rev-parse', '--verify', evidence.attempt.ref]));
 });
 
 test('the vendored diffops copy matches its recorded upstream digests', async () => {
