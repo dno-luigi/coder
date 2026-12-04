@@ -1,6 +1,8 @@
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { cleanupRun, loadTaskCard, prepareRun, verifyRun } from './index.js';
 import { readAttempts } from './attempts.js';
+import { readBytes, sonify } from './sonify.js';
 
 function option(args: string[], name: string): string {
   const index = args.indexOf(name);
@@ -31,10 +33,21 @@ async function main(): Promise<void> {
       }
       for (const finding of attempt.findings) console.log(`    ! ${finding}`);
     }
+  } else if (command === 'sonify') {
+    const first = option(args, '--a');
+    const second = args.includes('--b') ? option(args, '--b') : first;
+    const out = args.includes('--out') ? option(args, '--out') : path.join('sonified');
+    const result = await sonify(
+      readBytes(path.basename(first), await readFile(first)),
+      readBytes(path.basename(second), await readFile(second)),
+      out,
+      args.includes('--control-limit') ? { controlLimit: Number(option(args, '--control-limit')) } : {},
+    );
+    console.log(JSON.stringify(result, null, 2));
   } else if (command === 'cleanup') {
     await cleanupRun(option(args, '--run-dir'), { prune: args.includes('--prune') });
   } else {
-    throw new Error('usage: npm start -- prepare --card card.json --repo /path/to/repo [--work-root dir] | verify --run-dir dir --evidence-dir dir | history --run-dir dir | cleanup --run-dir dir [--prune]');
+    throw new Error('usage: npm start -- prepare --card card.json --repo /path/to/repo [--work-root dir] | verify --run-dir dir --evidence-dir dir | history --run-dir dir | sonify --a file [--b file] [--out dir] [--control-limit n] | cleanup --run-dir dir [--prune]');
   }
 }
 
