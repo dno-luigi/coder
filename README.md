@@ -209,6 +209,18 @@ A claim's voice is deterministic and stateless: the digest picks one of 36 chrom
 
 Read the two proofs together. A silent `pulse.null_test` establishes that the replayed claims are the destination claims; an audible control entry establishes that the dropped operation mattered. Neither establishes that no shorter operation set exists, and neither is a measurement of the input's audio content — the sound is a deterministic rendering of the claim set, not a recording.
 
+### Sweeping the history
+
+`npm run sweep` runs that check over every parent-child commit pair reachable from every ref, not only the pair you named:
+
+```sh
+npm run sweep [-- --repo /path/to/repo]
+```
+
+Every parent of every commit is a pair, so a merge contributes one transition per parent, and a commit with no parent is counted as a root rather than skipped. Each pair goes through the commit reader with the destination take rendered from `git show`, exactly as `sonify --repo` does, with the control check off (`--control-limit 0`) because a sweep asks whether the spans line up, not which single operation matters. One line is printed per pair — operations, residual in dBFS, claims, and whether it was silent — followed by every `span_outside_file`, `tiling_gap` and `hash_disagreement` entry, and the script exits non-zero if any pair fails to reproduce, is not exactly silent, or reports a segmentation disagreement.
+
+The sweep only sees the history the clone has. In a shallow clone it says so on its first lines; run `git fetch --unshallow` first, and a clone with no pairs at all is an error rather than a pass.
+
 ## Attempts, refs and history
 
 Every verification pins its candidate as `refs/verifier/<run-id>/attempt-<n>` **before** running any command, so a rejected candidate stays readable instead of becoming unreachable at the next `git gc`. The pin points at the immutable candidate commit, never at a branch.
