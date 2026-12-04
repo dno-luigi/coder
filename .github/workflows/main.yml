@@ -29,3 +29,23 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm test
       - run: npm run build
+
+  # The byte-exactness check reads bytes out of the trees it compares and walks every
+  # parent-child pair in every ref, so it needs the history a default checkout does not fetch.
+  # Hence its own job with fetch-depth: 0 instead of another step in `test`, whose shallow
+  # clone would leave the sweep with nothing to check. The sweep exits non-zero on any pair
+  # that is not exactly silent or reports a span that does not line up with its file.
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    name: sweep (byte-exact spans over the whole history)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run sweep
