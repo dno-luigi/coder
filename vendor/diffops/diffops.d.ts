@@ -105,6 +105,11 @@ export function diffops(
   },
 ): Promise<DiffResult>;
 
+export function replay(
+  origin: Material,
+  steps: Step[],
+): { claims: Claim[]; applied: number; skipped: unknown[] };
+
 export function reproduces(
   origin: Material,
   destination: Material,
