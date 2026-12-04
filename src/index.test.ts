@@ -10,7 +10,7 @@ import { diffops, reproduces } from '../vendor/diffops/diffops.js';
 import { cleanupRun, prepareRun, type TaskCard, verifyRun } from './index.js';
 import { transition, transitionInputs } from './transition.js';
 import { readAttempts } from './attempts.js';
-import { readBytes, render, sonify, sonifyCommits, voiceOf, VOICE_SPACE } from './sonify.js';
+import { readBytes, readCommits, render, sonify, sonifyCommits, voiceOf, VOICE_SPACE } from './sonify.js';
 import { digestContent } from './reader.js';
 
 const execFile = promisify(execFileCallback);
@@ -361,6 +361,52 @@ test('sonify reads a commit pair through the same tree reader as the evidence', 
   assert.equal(result.pulse.control.complete, true);
   assert.equal(result.pulse.control.collisions, 0);
   assert.equal(result.pulse.control.audible, result.pulse.control.total);
+  assert.deepEqual(result.segmentation?.hash_disagreement, []);
+  assert.deepEqual(result.segmentation?.tiling_gap, []);
+  assert.deepEqual(result.segmentation?.span_outside_file, []);
+});
+
+test('spans are byte offsets, so a non-ASCII file is still byte-exact', async () => {
+  const { root, repo, card } = await fixture();
+  const git = (args: string[]) => execFile('git', args, { cwd: repo });
+  // Six bytes of multi-byte characters in a nine-byte file: character offsets would end the
+  // last claim short of the file's own length, and the take read from the tree would say so.
+  const content = 'base — dash €\n';
+  await writeFile(path.join(repo, 'first.txt'), content);
+  await git(['add', '-A']);
+  await git(['commit', '-qm', 'unicode']);
+  const from = card.repository.base_commit;
+  const to = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+
+  const result = await sonifyCommits(repo, from, to, path.join(root, 'sonified'), { controlLimit: 100 });
+  assert.equal(result.input.b.bytes, Buffer.byteLength(content));
+  assert.deepEqual(result.segmentation?.span_outside_file, []);
+  assert.deepEqual(result.segmentation?.tiling_gap, []);
+  assert.deepEqual(result.segmentation?.hash_disagreement, []);
+  assert.equal(result.pulse.null_test.exact, true);
+  assert.equal(result.pulse.null_test.residual_dbfs, -240);
+});
+
+test('the destination take comes from the tree, so a changed byte is audible', async () => {
+  const { root, repo, card } = await fixture();
+  const git = (args: string[]) => execFile('git', args, { cwd: repo });
+  await writeFile(path.join(repo, 'first.txt'), 'base\nline two\n');
+  await git(['add', '-A']);
+  await git(['commit', '-qm', 'second']);
+  const from = card.repository.base_commit;
+  const to = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+  const { a, b, renderB } = await readCommits(repo, from, to);
+
+  // The proof still runs on the reader's claims; only the take is tampered with, standing in
+  // for a tree that does not hold the bytes the spans point at. The null test has to notice,
+  // which it could not do while the take was rendered from those same claims.
+  const tampered = {
+    ...renderB,
+    claims: renderB.claims.map((claim, index) => index === 0 ? { ...claim, hash: digestContent('not the bytes at that span') } : claim),
+  };
+  const result = await sonify(a, b, path.join(root, 'sonified'), { domain: 'code', unit: 'block', renderAgainst: tampered });
+  assert.equal(result.pulse.null_test.exact, false);
+  assert.ok(result.pulse.null_test.residual_rms > 0);
 });
 
 test('distinct claims are rendered through distinct voices', async () => {

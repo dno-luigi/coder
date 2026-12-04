@@ -177,6 +177,8 @@ npm start -- sonify --repo . --from <base-rev> --to <candidate-rev> --out sonifi
 
 Both sides then carry every path in the union of the two trees, as the evidence does, and `input.a.name` / `input.b.name` are the revisions rather than file names.
 
+For a commit pair the two sides are not read the same way, on purpose. The operations and the proof come from the reader's claims, but the destination take is rendered from the bytes of the destination tree, fetched per file with `git show <rev>:<path>` and sliced at the spans the reader reported. A silent null test therefore says something the claim-domain proof cannot say on its own: those spans really are byte ranges into the files they claim to describe. The `segmentation` field reports what that check found.
+
 The command writes five 8 kHz, 16-bit mono WAVs and prints one JSON record:
 
 | take | contents |
@@ -202,6 +204,7 @@ A claim's voice is deterministic and stateless: the digest picks one of 36 chrom
   - `removable`: the residual is silent and dropping the operation still reproduces the destination, so the step really can be removed.
   - `collision`: the residual is silent but the destination changed, so the rendering could not resolve that step. Silence here is a limit of the transport, not a finding about the operation.
 - `pulse.resolution`: how crowded the voice space was. `voices` is its size, `distinct` the number used, `claims` how many were considered, and `collisions` how many claims share a voice with a claim of a different digest. `note` says in words whether every claim had its own voice; when `collisions` is non-zero, a silent control entry may be a collision rather than a removable step.
+- `segmentation`: present for a commit pair. `destination` is how the take was read (`git show`), `files` and `claims` count what was read, and `span_outside_file`, `tiling_gap` and `hash_disagreement` list every claim whose span does not line up with the tree — a span past the end of its file, a hole or overlap in the file's tiling, or a slice whose digest differs from the claim's. `note` says in words whether every claim was a byte-exact slice.
 - `limitation`: what the measurement does not establish, in the same voice as the evidence records.
 
 Read the two proofs together. A silent `pulse.null_test` establishes that the replayed claims are the destination claims; an audible control entry establishes that the dropped operation mattered. Neither establishes that no shorter operation set exists, and neither is a measurement of the input's audio content — the sound is a deterministic rendering of the claim set, not a recording.
