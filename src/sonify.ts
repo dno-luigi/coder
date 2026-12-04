@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { diffops, replay, type Claim, type Step } from '../vendor/diffops/diffops.js';
-import { digestContent, type SnapshotSource } from './reader.js';
+import { blobAt, digestContent, type SnapshotSource } from './reader.js';
 import { transitionInputs } from './transition.js';
 
 // Sonified diffops: any input, one take per side, and a null test on the transition.
@@ -94,19 +94,101 @@ function sideDigest(side: SonifyInput): string {
   return digestContent(side.sources.map(source => `${source.id}\u0000${source.digest}`).join('\n'));
 }
 
+// What the byte-derived destination take found when it went looking for the spans the reader
+// reported. These are observations, not verdicts: a mismatch is a fact about the reader.
+export type SegmentationReport = {
+  destination: 'git show';
+  files: number;
+  claims: number;
+  span_outside_file: string[];
+  tiling_gap: string[];
+  hash_disagreement: string[];
+  note: string;
+};
+
+export type CommitPair = {
+  a: SonifyInput;
+  b: SonifyInput;
+  // The same destination, read back out of the tree. The proof runs on `b`; the take is
+  // rendered from this so that the null test compares the claims against the bytes.
+  renderB: SonifyInput;
+  segmentation: SegmentationReport;
+};
+
+// The destination take, built from the tree's bytes rather than from the claims being checked.
+// Each claim's span is read as a byte range into `git show <rev>:<path>`, and the voice comes
+// from the slice that comes back. If the reader produced those spans correctly, the byte take
+// is the claim take and the null test is silent; if a span is off, or the file is not tiled end
+// to end, the residual is not. That is the whole point: a silence that could only be produced
+// by reading the tree the same way the claims did would prove nothing about the reading.
+async function destinationFromBytes(
+  cwd: string,
+  rev: string,
+  side: SonifyInput,
+): Promise<{ side: SonifyInput; report: SegmentationReport }> {
+  const bySource = new Map<string, Claim[]>();
+  for (const claim of side.claims) {
+    const list = bySource.get(claim.source) ?? [];
+    list.push(claim);
+    bySource.set(claim.source, list);
+  }
+
+  const claims: Claim[] = [];
+  const spanOutsideFile: string[] = [];
+  const tilingGap: string[] = [];
+  const hashDisagreement: string[] = [];
+  let size = 0;
+
+  for (const [source, list] of [...bySource].sort((left, right) => left[0].localeCompare(right[0]))) {
+    const name = side.sources.find(entry => entry.id === source)?.name ?? source;
+    const bytes = (await blobAt(cwd, rev, name)) ?? Buffer.alloc(0);
+    size += bytes.length;
+
+    let cursor = 0;
+    for (const claim of [...list].sort((left, right) => left.start - right.start || left.end - right.end)) {
+      if (claim.start !== cursor) tilingGap.push(`${name}:${cursor}->${claim.start}`);
+      if (claim.end > bytes.length) spanOutsideFile.push(`${name}:${claim.start}-${claim.end} of ${bytes.length}`);
+      const slice = bytes.subarray(claim.start, Math.min(claim.end, bytes.length));
+      const hash = digestContent(slice);
+      if (hash !== claim.hash) hashDisagreement.push(`${name}:${claim.start}-${claim.end}`);
+      claims.push({ ...claim, hash });
+      cursor = Math.max(cursor, claim.end);
+    }
+    if (cursor !== bytes.length) tilingGap.push(`${name}:${cursor}!=${bytes.length}`);
+  }
+
+  const disagreements = spanOutsideFile.length + tilingGap.length + hashDisagreement.length;
+  const report: SegmentationReport = {
+    destination: 'git show',
+    files: bySource.size,
+    claims: claims.length,
+    span_outside_file: spanOutsideFile,
+    tiling_gap: tilingGap,
+    hash_disagreement: hashDisagreement,
+    note: disagreements === 0
+      ? `all ${claims.length} claim(s) across ${bySource.size} file(s) are byte-exact slices of the destination tree, so a silent null test also vouches for the spans that produced them`
+      : `${disagreements} of ${claims.length} claim(s) do not line up with the bytes on disk (${spanOutsideFile.length} span(s) past the end, ${tilingGap.length} tiling gap(s), ${hashDisagreement.length} hash disagreement(s)); the destination take is therefore not the claim take`,
+  };
+  return { side: { name: side.name, size, claims, sources: side.sources }, report };
+}
+
 // The commit reader is the one that feeds the transition evidence: the same hunk-level claims
-// the verifier accounts its operations against. Reading commits through the same function is
-// what keeps the take and the evidence from disagreeing about what the change is made of.
+// the verifier accounts its operations against, for the origin side the take is replayed from.
+// The destination side is not taken from those claims; it is read back out of the tree.
 export async function readCommits(
   cwd: string,
   from: string,
   to: string,
-): Promise<{ a: SonifyInput; b: SonifyInput }> {
+): Promise<CommitPair> {
   const { origin, destination } = await transitionInputs(cwd, from, to);
-  return {
-    a: { name: from, size: totalBytes(origin.sources), claims: origin.claims, sources: origin.sources },
-    b: { name: to, size: totalBytes(destination.sources), claims: destination.claims, sources: destination.sources },
-  };
+  const a: SonifyInput = { name: from, size: totalBytes(origin.sources), claims: origin.claims, sources: origin.sources };
+  const derived = await destinationFromBytes(cwd, to, {
+    name: to,
+    size: totalBytes(destination.sources),
+    claims: destination.claims,
+    sources: destination.sources,
+  });
+  return { a, b: { name: to, size: totalBytes(destination.sources), claims: destination.claims, sources: destination.sources }, renderB: derived.side, segmentation: derived.report };
 }
 
 // Block boundaries are a power of two derived from the input length, so a small edit moves
@@ -383,6 +465,9 @@ export type SonifiedTransition = {
     seconds: number;
     takes: { a: string; b: string; replayed: string; residual: string; diff: string };
   };
+  // Present for a commit pair only: what the byte-derived destination take found when it read
+  // the tree instead of trusting the claims.
+  segmentation?: SegmentationReport;
   pulse: {
     a: { rms: number; peak: number };
     b: { rms: number; peak: number };
@@ -430,7 +515,7 @@ export async function sonify(
   a: SonifyInput,
   b: SonifyInput,
   outDir: string,
-  options: { controlLimit?: number; domain?: string; unit?: string } = {},
+  options: { controlLimit?: number; domain?: string; unit?: string; renderAgainst?: SonifyInput } = {},
 ): Promise<SonifiedTransition> {
   const result = await diffops(
     { claims: a.claims, sources: a.sources },
@@ -439,7 +524,10 @@ export async function sonify(
   );
 
   const signalA = render(a.claims);
-  const signalB = render(b.claims);
+  // The take the proof is held against. For a commit pair this is the destination read from
+  // the tree, so the operations and the proof stay in the claim domain while the signal comes
+  // from bytes; a silent null test then also says the claims were cut where the bytes are.
+  const signalB = render((options.renderAgainst ?? b).claims);
   const replayedClaims = replay({ claims: a.claims, sources: a.sources }, result.steps).claims;
   const replayed = render(replayedClaims);
   const nullTest = compare(replayed, signalB);
@@ -568,6 +656,7 @@ export async function sonifyCommits(
   outDir: string,
   options: { controlLimit?: number } = {},
 ): Promise<SonifiedTransition> {
-  const { a, b } = await readCommits(cwd, from, to);
-  return sonify(a, b, outDir, { ...options, domain: 'code', unit: 'block' });
+  const { a, b, renderB, segmentation } = await readCommits(cwd, from, to);
+  const result = await sonify(a, b, outDir, { ...options, domain: 'code', unit: 'block', renderAgainst: renderB });
+  return { ...result, segmentation };
 }
