@@ -69,7 +69,7 @@ async function gitText(cwd: string, args: string[]): Promise<string> {
 
 // A path that does not exist in a revision is an absent object, not a failed command: the
 // caller asked for a tree that legitimately does not contain it.
-async function objectAt(cwd: string, rev: string, file: string): Promise<Buffer | null> {
+export async function blobAt(cwd: string, rev: string, file: string): Promise<Buffer | null> {
   try {
     return await gitRaw(cwd, ['show', `${rev}:${file}`]);
   } catch {
@@ -142,17 +142,35 @@ export function blockRanges(text: string, changed: [number, number][]): [number,
   return out;
 }
 
+// A span is a byte range: `SnapshotSource.bytes` counts bytes, the file is bytes, and any
+// consumer that reads the tree at a span is reading bytes. The diff reports line numbers and
+// the block ranges are cut in characters, so the boundaries have to be converted before they
+// become spans. Returning character offsets made every non-ASCII file end a few bytes short of
+// its own length — the sonifier's byte-derived take found that, which is the sort of thing that
+// check exists for.
+function toByteOffsets(text: string, ranges: [number, number][]): [number, number][] {
+  const bounds = [...new Set(ranges.flat())].sort((left, right) => left - right);
+  const offsets = new Map<number, number>();
+  let characters = 0;
+  let bytes = 0;
+  for (const bound of bounds) {
+    bytes += Buffer.byteLength(text.slice(characters, bound), 'utf8');
+    characters = bound;
+    offsets.set(bound, bytes);
+  }
+  return ranges.map(([start, end]) => [offsets.get(start) ?? 0, offsets.get(end) ?? 0]);
+}
+
 function addClaims(list: Claim[], source: string, bytes: Buffer | null, changed: [number, number][]): void {
   if (!bytes || bytes.length === 0) return;
   const binary = isBinary(bytes);
   const text = binary ? '' : bytes.toString('utf8');
   const ranges: [number, number][] = binary || changed.length === 0
     ? [[0, bytes.length]]
-    : blockRanges(text, changed).filter(([start, end]) => end > start);
+    : toByteOffsets(text, blockRanges(text, changed)).filter(([start, end]) => end > start);
 
   for (const [start, end] of ranges) {
-    const slice = binary ? bytes.subarray(start, end) : Buffer.from(text.slice(start, end), 'utf8');
-    list.push({ source, start, end, kind: 'block', hash: digestContent(slice), path: [] });
+    list.push({ source, start, end, kind: 'block', hash: digestContent(bytes.subarray(start, end)), path: [] });
   }
 }
 
@@ -178,8 +196,8 @@ export async function readTreePair(cwd: string, baseRev: string, candidateRev: s
 
   for (const file of paths) {
     const source = `path:${file}`;
-    const baseBytes = basePaths.includes(file) ? await objectAt(cwd, baseRev, file) : null;
-    const candidateBytes = candidatePaths.includes(file) ? await objectAt(cwd, candidateRev, file) : null;
+    const baseBytes = basePaths.includes(file) ? await blobAt(cwd, baseRev, file) : null;
+    const candidateBytes = candidatePaths.includes(file) ? await blobAt(cwd, candidateRev, file) : null;
 
     origin.sources.push({ id: source, name: file, unit: 'block', bytes: baseBytes?.length ?? 0, digest: digestContent(baseBytes ?? '') });
     destination.sources.push({ id: source, name: file, unit: 'block', bytes: candidateBytes?.length ?? 0, digest: digestContent(candidateBytes ?? '') });
