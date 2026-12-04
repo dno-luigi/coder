@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { cleanupRun, loadTaskCard, prepareRun, verifyRun } from './index.js';
+import { readAttempts } from './attempts.js';
 
 function option(args: string[], name: string): string {
   const index = args.indexOf(name);
@@ -17,10 +18,23 @@ async function main(): Promise<void> {
     const evidence = await verifyRun(option(args, '--run-dir'), option(args, '--evidence-dir'));
     console.log(JSON.stringify(evidence, null, 2));
     if (evidence.status !== 'VERIFIED') process.exitCode = 1;
+  } else if (command === 'history') {
+    const attempts = await readAttempts(option(args, '--run-dir'));
+    if (!attempts.length) {
+      console.log('no attempts recorded');
+    }
+    for (const attempt of attempts) {
+      const measured = attempt.transition;
+      console.log(`${String(attempt.index).padStart(2)}  ${attempt.status.padEnd(8)}  ${attempt.candidate_commit.slice(0, 10)}  operations ${String(measured.operations).padStart(3)}  replay ${measured.reproduced ? 'yes' : 'no'}  required ${measured.required}/${measured.required + measured.redundant}  ${attempt.ref}`);
+      if (attempt.from_previous) {
+        console.log(`    from attempt ${attempt.index - 1}: ${attempt.from_previous.operations} operation(s) [${attempt.from_previous.names.join(', ') || 'none'}] replay ${attempt.from_previous.reproduced ? 'yes' : 'no'}`);
+      }
+      for (const finding of attempt.findings) console.log(`    ! ${finding}`);
+    }
   } else if (command === 'cleanup') {
-    await cleanupRun(option(args, '--run-dir'));
+    await cleanupRun(option(args, '--run-dir'), { prune: args.includes('--prune') });
   } else {
-    throw new Error('usage: npm start -- prepare --card card.json --repo /path/to/repo [--work-root dir] | verify --run-dir dir --evidence-dir dir | cleanup --run-dir dir');
+    throw new Error('usage: npm start -- prepare --card card.json --repo /path/to/repo [--work-root dir] | verify --run-dir dir --evidence-dir dir | history --run-dir dir | cleanup --run-dir dir [--prune]');
   }
 }
 

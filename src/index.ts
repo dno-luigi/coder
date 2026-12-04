@@ -3,6 +3,8 @@ import { spawn } from 'node:child_process';
 import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { transition, type Intent, type TransitionEvidence } from './transition.js';
+import { attemptRef, nextAttemptIndex, readAttempts, writeAttempt } from './attempts.js';
 
 export type TaskCard = {
   schema_version: 1;
@@ -17,6 +19,7 @@ export type TaskCard = {
     required_checks?: { candidate_unchanged?: boolean; verifier_worktree_clean?: boolean };
   };
   operator_gate?: { require_approval_before_durable_action?: boolean };
+  intent?: Intent;
 };
 
 type RunManifest = {
@@ -53,6 +56,14 @@ export type VerificationEvidence = {
   verifier: { worktree: string; distinct_from_implementer: boolean; clean_before: boolean; clean_after: boolean; candidate_unchanged: boolean };
   environment: { node: string; git: string; platform: string; arch: string };
   commands: CommandEvidence[];
+  transition: TransitionEvidence;
+  attempt: {
+    index: number;
+    ref: string;
+    previous_candidate: string | null;
+    previous_findings: string[];
+    transition_from_previous: TransitionEvidence | null;
+  };
   findings: string[];
   limitation: string;
 };
@@ -89,6 +100,24 @@ function validateCard(card: TaskCard): void {
       !Number.isFinite(card.verification.timeout_seconds) || card.verification.timeout_seconds <= 0 ||
       !Array.isArray(card.verification.acceptance_criteria) || card.verification.acceptance_criteria.length === 0) {
     throw new Error('verification requires non-empty argv commands, positive timeout, and acceptance criteria');
+  }
+  if (card.intent) {
+    const lists: [string, unknown][] = [['creates', card.intent.creates], ['modifies', card.intent.modifies], ['deletes', card.intent.deletes]];
+    for (const [name, list] of lists) {
+      if (list === undefined) continue;
+      if (!Array.isArray(list) || list.some(entry => typeof entry !== 'string' || !entry.trim() || path.isAbsolute(entry) || entry.split(/[\\/]/).includes('..'))) {
+        throw new Error(`intent.${name} must be relative, non-empty paths`);
+      }
+    }
+    if (card.intent.relocates !== undefined && (!Array.isArray(card.intent.relocates) || card.intent.relocates.some(entry => typeof entry?.from !== 'string' || typeof entry?.to !== 'string' || !entry.from.trim() || !entry.to.trim()))) {
+      throw new Error('intent.relocates must be { from, to } path pairs');
+    }
+    if (card.intent.max_operations !== undefined && (!Number.isInteger(card.intent.max_operations) || card.intent.max_operations <= 0)) {
+      throw new Error('intent.max_operations must be a positive integer');
+    }
+    if (card.intent.require_intent_match !== undefined && typeof card.intent.require_intent_match !== 'boolean') {
+      throw new Error('intent.require_intent_match must be boolean');
+    }
   }
 }
 
@@ -170,6 +199,13 @@ export async function verifyRun(runDir: string, evidenceDir: string): Promise<Ve
   const manifest = await readManifest(runDir);
   const { card, repo_path: repo, implementation_path: implementation, run_id: runId } = manifest;
   const verifier = path.join(runDir, 'verifier');
+  // Read the chain before doing anything else: the previous candidate is the state this
+  // attempt is a transition from, and it must be the one that was recorded, not one that
+  // later work happened to leave behind.
+  const attemptsBefore = await readAttempts(runDir);
+  const previous = attemptsBefore.length ? attemptsBefore[attemptsBefore.length - 1] : null;
+  const attemptIndex = await nextAttemptIndex(runDir);
+  let transitionFromPrevious: TransitionEvidence | null = null;
   let evidence: VerificationEvidence | undefined;
   try {
     const resolvedImplementation = await realpath(implementation);
@@ -181,6 +217,9 @@ export async function verifyRun(runDir: string, evidenceDir: string): Promise<Ve
     if (denied.length) throw new Error(`changed paths outside task scope: ${denied.join(', ')}`);
     const patch = await git(implementation, ['diff', '--binary', card.repository.base_commit, candidateTree]);
     const candidateCommit = await git(implementation, ['-c', 'user.name=Verifier MVP', '-c', 'user.email=verifier-mvp@localhost', 'commit-tree', candidateTree, '-p', card.repository.base_commit, '-m', `Candidate for ${card.task_id}`]);
+    // Pin before verifying: a rejected candidate that is never named is the one thing this
+    // harness cannot hand to a reviewer afterwards.
+    await git(repo, ['update-ref', attemptRef(runId, attemptIndex), candidateCommit]);
     await git(repo, ['worktree', 'add', '--detach', verifier, candidateCommit]);
     const verifierRealPath = await realpath(verifier);
     const before = await git(verifier, ['status', '--porcelain', '--untracked-files=all']);
@@ -197,17 +236,34 @@ export async function verifyRun(runDir: string, evidenceDir: string): Promise<Ve
     const cleanAfter = !afterStatus;
     const candidateUnchanged = finalHead === candidateCommit && finalTree === candidateTree;
     const failedCommands = commands.filter(command => command.exit_code !== 0 || command.timed_out);
+    const transitionEvidence = await transition(repo, card.repository.base_commit, candidateTree, card.intent);
+    // What this attempt changed relative to the last one, with no intent to account against:
+    // the stated transition between attempts is the previous findings, and those are prose.
+    transitionFromPrevious = previous
+      ? await transition(repo, previous.candidate_commit, candidateCommit)
+      : null;
     const findings = [
       ...failedCommands.map(command => `command failed (exit ${command.exit_code}${command.timed_out ? ', timed out' : ''}): ${command.argv.join(' ')}`),
       ...(!cleanAfter ? ['verifier worktree is dirty after tests'] : []),
       ...(!candidateUnchanged ? ['candidate commit/tree changed during verification'] : []),
+      ...(!transitionEvidence.proof.reproduction.reproduced && !transitionEvidence.residual.truncated ? ['the derived operation set does not replay into the candidate'] : []),
+      ...(transitionEvidence.proof.irredundance.redundant.length ? [`redundant operations in the transition: ${transitionEvidence.proof.irredundance.redundant.join(', ')}`] : []),
+      ...(card.intent?.require_intent_match && transitionEvidence.intent.unaccounted.length ? [`operations outside the stated transition: ${transitionEvidence.intent.unaccounted.join(', ')}`] : []),
+      ...(card.intent?.require_intent_match && transitionEvidence.intent.unmet.length ? [`stated transition not achieved: ${transitionEvidence.intent.unmet.join(', ')}`] : []),
     ];
     evidence = {
       schema_version: 1, run_id: runId, task_id: card.task_id, status: findings.length ? 'REJECTED' : 'VERIFIED', created_at: new Date().toISOString(),
       repository: { path: repo, base_commit: card.repository.base_commit, candidate_commit: candidateCommit, candidate_tree: candidateTree },
       patch_sha256: (await import('node:crypto')).createHash('sha256').update(patch).digest('hex'), changed_paths: changedPaths,
       implementer: { worktree: resolvedImplementation }, verifier: { worktree: verifierRealPath, distinct_from_implementer: resolvedImplementation !== verifierRealPath, clean_before: !before, clean_after: cleanAfter, candidate_unchanged: candidateUnchanged },
-      environment: { node: process.version, git: await git(repo, ['--version']), platform: process.platform, arch: process.arch }, commands, findings,
+      environment: { node: process.version, git: await git(repo, ['--version']), platform: process.platform, arch: process.arch }, commands, transition: transitionEvidence,
+      attempt: {
+        index: attemptIndex,
+        ref: attemptRef(runId, attemptIndex),
+        previous_candidate: previous?.candidate_commit ?? null,
+        previous_findings: previous?.findings ?? [],
+        transition_from_previous: transitionFromPrevious,
+      }, findings,
       limitation: 'Git worktrees prove workspace separation and provenance, not OS-level containment. Repository tests run as this user; never use with hostile code or secrets.',
     };
   } finally {
@@ -215,14 +271,54 @@ export async function verifyRun(runDir: string, evidenceDir: string): Promise<Ve
   }
   if (!evidence) throw new Error('verification did not produce evidence');
   await mkdir(evidenceDir, { recursive: true });
-  const evidencePath = path.join(evidenceDir, `${runId}.json`);
+  const evidencePath = path.join(evidenceDir, attemptIndex === 1 ? `${runId}.json` : `${runId}.attempt-${attemptIndex}.json`);
   await writeFile(evidencePath, `${JSON.stringify(evidence, null, 2)}\n`, { flag: 'wx' });
+  await writeAttempt(runDir, {
+    schema_version: 1,
+    run_id: evidence.run_id,
+    index: attemptIndex,
+    candidate_commit: evidence.repository.candidate_commit,
+    candidate_tree: evidence.repository.candidate_tree,
+    created_at: evidence.created_at,
+    status: evidence.status,
+    findings: evidence.findings,
+    ref: attemptRef(runId, attemptIndex),
+    transition: {
+      operations: evidence.transition.operations.length,
+      names: [...new Set(evidence.transition.operations.map(operation => operation.name))].sort(),
+      reproduced: evidence.transition.proof.reproduction.reproduced,
+      required: evidence.transition.proof.irredundance.required,
+      redundant: evidence.transition.proof.irredundance.redundant.length,
+      truncated: evidence.transition.residual.truncated,
+    },
+    from_previous: transitionFromPrevious
+      ? {
+          candidate: previous?.candidate_commit ?? null,
+          operations: transitionFromPrevious.operations.length,
+          names: [...new Set(transitionFromPrevious.operations.map(operation => operation.name))].sort(),
+          reproduced: transitionFromPrevious.proof.reproduction.reproduced,
+        }
+      : null,
+  });
   return evidence;
 }
 
-export async function cleanupRun(runDir: string): Promise<void> {
+// Cleanup removes the working state. Attempt refs are kept by default: they are the only
+// thing pointing at the candidates this run produced, and a rejected candidate is evidence a
+// reviewer may still need. `prune` releases them when the run is done being reviewed.
+export async function cleanupRun(runDir: string, options: { prune?: boolean } = {}): Promise<void> {
   const manifest = await readManifest(runDir);
   await git(manifest.repo_path, ['worktree', 'remove', '--force', manifest.implementation_path]);
+  if (options.prune) {
+    // Sweep the run's whole namespace, not the attempts that were recorded. A verification
+    // that pinned a candidate and then died before writing its attempt record leaves a ref
+    // that no record names; pruning by record would leave it behind forever.
+    const namespace = `refs/verifier/${manifest.run_id}`;
+    const refs = await git(manifest.repo_path, ['for-each-ref', '--format=%(refname)', namespace]).catch(() => '');
+    for (const ref of refs.split('\n').map(entry => entry.trim()).filter(Boolean)) {
+      await git(manifest.repo_path, ['update-ref', '-d', ref]).catch(() => undefined);
+    }
+  }
   await rm(runDir, { recursive: true, force: true });
 }
 

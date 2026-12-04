@@ -140,10 +140,33 @@ npm start -- verify --run-dir /tmp/coder-work/<run-id> --evidence-dir /path/to/e
 The harness stages the implementer changes, rejects paths outside `allowed_paths`, creates an immutable candidate commit object, then creates a **new detached verifier worktree** at that exact commit. Commands are argument arrays (no shell), run in the verifier directory with a timeout, minimal inherited environment, and bounded output. Evidence is written once to `<evidence-dir>/<run-id>.json`; failed commands yield `REJECTED` and exit code 1. The implementer worktree is retained for operator review until explicitly cleaned up:
 
 ```sh
-npm start -- cleanup --run-dir /tmp/coder-work/<run-id>
+npm start -- cleanup --run-dir /tmp/coder-work/<run-id> [--prune]
 ```
 
 The verifier worktree is removed after verification, including on failure. Evidence contains candidate/base IDs, changed paths, patch digest, worktree identities and cleanliness checks, command argv, timestamps, stdout/stderr, exit codes, and environment versions. Existing evidence files are never overwritten.
+
+## The transition
+
+Alongside the patch digest the evidence records the transition: the operations between the base and the candidate, whether that operation set replays into the candidate, and whether any single operation can be removed and still reproduce it. The derivation runs on the vendored, dependency-free `diffops` engine in `vendor/diffops/`; `src/reader.ts` turns the two git trees into claims and `src/transition.ts` accounts them.
+
+A task card may state the transition it asks for:
+
+```json
+"intent": { "modifies": ["docs/"], "require_intent_match": false }
+```
+
+Operations on paths outside that statement are recorded as `unaccounted`; declared paths with no operation are `unmet`. They reject the run only when `require_intent_match` is true. What the proofs establish is that the operations replay and that none is removable — not that no shorter sequence exists, which every evidence record states in its `limitation` field.
+
+## Attempts, refs and history
+
+Every verification pins its candidate as `refs/verifier/<run-id>/attempt-<n>` **before** running any command, so a rejected candidate stays readable instead of becoming unreachable at the next `git gc`. The pin points at the immutable candidate commit, never at a branch.
+
+- Attempt 1 writes `<evidence-dir>/<run-id>.json`; later attempts write `<evidence-dir>/<run-id>.attempt-<n>.json`, and each records what changed since the attempt before it.
+- A summary of each attempt is written once to `<run-dir>/attempts/attempt-<n>.json`.
+- `npm start -- history --run-dir <run-dir>` prints the chain: attempt index, status, short candidate, operation count, replay verdict, required operations, and each attempt's findings.
+- `cleanup` keeps the refs. `cleanup --prune` deletes **every** ref under `refs/verifier/<run-id>/`, including one left by a verification that pinned a candidate and died before writing its attempt record.
+- Pruning removes the only name pointing at those candidate commits; Git's normal maintenance may then collect them. Prune once review is finished.
+- `history` reads the run directory, so run it before cleanup. Afterwards the chain is still recoverable from the evidence files, which carry `attempt.index` and `attempt.previous_candidate`.
 
 ## Scope and security notes
 
