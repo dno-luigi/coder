@@ -1,0 +1,27 @@
+{
+  "source": "https://github.com/Ai-Nspired/foundry",
+  "path": "lib/diffops",
+  "commit": "ff7e4a6",
+  "vendored_at": "2026-12-04",
+  "note": "Copied verbatim. Dependency-free: no network, no model, no node builtins. UPSTREAM.json pins each file by digest so a local edit cannot pass unnoticed.",
+  "files": {
+    "canon.js": {
+      "sha256": "b97a16e42ce8e89ad7df707abd40f4992d1f7f794d78a029c4cdfe0dc58ed9f9"
+    },
+    "diffops.js": {
+      "sha256": "4175d7e57a085dbb54c61f1ab52f0c45c7ddb14cbaab784e93f5f9f8764047f0"
+    },
+    "dspps.js": {
+      "sha256": "589cdd8d38119da3e650ab413c6525ef8e044b01d66f1112be90a0ba08a6c13d"
+    },
+    "names.js": {
+      "sha256": "1fd5136bb2de867b8441d4a041e488c8138d7e02b28f6804b49224c9f1199e1d"
+    },
+    "ripple.js": {
+      "sha256": "0e12bb742f571f3b375b73028d4bfec2f3ae7f9e0719257db9a2eac7dd77c4af"
+    },
+    "weave.js": {
+      "sha256": "5420de4fad6621e6a9924dc0bc5d448f1da01541502944d58b7a6831463ccecc"
+    }
+  }
+}

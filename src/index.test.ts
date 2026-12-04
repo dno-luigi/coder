@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, test } from 'node:test';
+import { createHash } from 'node:crypto';
+import { diffops, reproduces } from '../vendor/diffops/diffops.js';
 import { cleanupRun, prepareRun, type TaskCard, verifyRun } from './index.js';
+import { transitionInputs } from './transition.js';
 
 const execFile = promisify(execFileCallback);
 const temporary: string[] = [];
@@ -73,4 +76,130 @@ test('changes outside the authorized paths are rejected before verifier executio
   await writeFile(path.join(prepared.implementationPath, 'unauthorized.txt'), 'nope');
   await assert.rejects(verifyRun(prepared.runDir, path.join(root, 'evidence')), /outside task scope/);
   await cleanupRun(prepared.runDir);
+});
+
+test('a transition that changes nothing has no operations and still replays', async () => {
+  const { root, repo, card } = await fixture();
+  const prepared = await prepareRun(card, repo, path.join(root, 'work'));
+  await writeFile(path.join(prepared.implementationPath, 'first.txt'), 'base\n');
+  const evidence = await verifyRun(prepared.runDir, path.join(root, 'evidence'));
+  assert.equal(evidence.status, 'VERIFIED');
+  assert.equal(evidence.transition.exact, true);
+  assert.equal(evidence.transition.operations.length, 0);
+  assert.equal(evidence.transition.proof.reproduction.reproduced, true);
+  assert.equal(evidence.transition.proof.irredundance.checked, 0);
+  assert.deepEqual(evidence.transition.intent.unaccounted, []);
+  await cleanupRun(prepared.runDir);
+});
+
+test('a pure move is one relocation, not a drop and an innovation', async () => {
+  const { root, repo, card } = await fixture();
+  card.implementation.allowed_paths = ['first.txt', 'moved.txt'];
+  // The move removes first.txt, so a verifier command that reads it would fail for a reason
+  // that has nothing to do with the transition under test.
+  card.verification.commands = [[process.execPath, '-e', 'process.stdout.write("ok")']];
+  const prepared = await prepareRun(card, repo, path.join(root, 'work'));
+  await rm(path.join(prepared.implementationPath, 'first.txt'));
+  await writeFile(path.join(prepared.implementationPath, 'moved.txt'), 'base\n');
+  const evidence = await verifyRun(prepared.runDir, path.join(root, 'evidence'));
+  assert.equal(evidence.status, 'VERIFIED');
+  assert.equal(evidence.transition.operations.length, 1);
+  const only = evidence.transition.operations[0];
+  assert.equal(only?.name, 'relocated');
+  assert.equal(only?.path, 'first.txt');
+  assert.equal(only?.to_path, 'moved.txt');
+  assert.equal(evidence.transition.proof.reproduction.reproduced, true);
+  await cleanupRun(prepared.runDir);
+});
+
+test('a single edit replays and no operation is removable', async () => {
+  const { root, repo, card } = await fixture();
+  const prepared = await prepareRun(card, repo, path.join(root, 'work'));
+  await writeFile(path.join(prepared.implementationPath, 'first.txt'), 'candidate\n');
+  const evidence = await verifyRun(prepared.runDir, path.join(root, 'evidence'));
+  const moved = evidence.transition;
+  assert.equal(evidence.status, 'VERIFIED');
+  assert.equal(moved.proof.reproduction.reproduced, true);
+  assert.deepEqual(moved.operations.map(operation => operation.name).sort(), ['justifieddrp', 'justifiednnvtn']);
+  assert.equal(moved.proof.irredundance.established, true);
+  assert.deepEqual(moved.proof.irredundance.redundant, []);
+  assert.equal(moved.proof.irredundance.required, moved.proof.irredundance.checked);
+  await cleanupRun(prepared.runDir);
+});
+
+test('an operation the card did not state is recorded, and rejects only when the card demands it', async () => {
+  const { root, repo, card } = await fixture();
+  const evidenceDir = path.join(root, 'evidence');
+
+  card.implementation.allowed_paths = ['first.txt', 'second.txt'];
+  const loose = await prepareRun(card, repo, path.join(root, 'work-a'));
+  await writeFile(path.join(loose.implementationPath, 'first.txt'), 'candidate\n');
+  await writeFile(path.join(loose.implementationPath, 'second.txt'), 'extra\n');
+  const unstated = await verifyRun(loose.runDir, evidenceDir);
+  assert.equal(unstated.status, 'VERIFIED');
+  assert.equal(unstated.transition.intent.declared, false);
+  assert.deepEqual(unstated.transition.intent.unaccounted, []);
+  await cleanupRun(loose.runDir);
+
+  card.intent = { modifies: ['first.txt'] };
+  const declared = await prepareRun(card, repo, path.join(root, 'work-b'));
+  await writeFile(path.join(declared.implementationPath, 'first.txt'), 'candidate\n');
+  await writeFile(path.join(declared.implementationPath, 'second.txt'), 'extra\n');
+  const recorded = await verifyRun(declared.runDir, evidenceDir);
+  assert.equal(recorded.status, 'VERIFIED');
+  assert.deepEqual(recorded.transition.intent.unaccounted, ['second.txt']);
+  await cleanupRun(declared.runDir);
+
+  card.intent = { modifies: ['first.txt'], require_intent_match: true };
+  const strict = await prepareRun(card, repo, path.join(root, 'work-c'));
+  await writeFile(path.join(strict.implementationPath, 'first.txt'), 'candidate\n');
+  await writeFile(path.join(strict.implementationPath, 'second.txt'), 'extra\n');
+  const rejected = await verifyRun(strict.runDir, evidenceDir);
+  assert.equal(rejected.status, 'REJECTED');
+  assert.match(rejected.findings.join(' '), /outside the stated transition: second\.txt/);
+  await cleanupRun(strict.runDir);
+});
+
+test('a stated change that did not happen is an unmet intent', async () => {
+  const { root, repo, card } = await fixture();
+  card.intent = { creates: ['missing.txt'], require_intent_match: true };
+  const prepared = await prepareRun(card, repo, path.join(root, 'work'));
+  const evidence = await verifyRun(prepared.runDir, path.join(root, 'evidence'));
+  assert.equal(evidence.status, 'REJECTED');
+  assert.deepEqual(evidence.transition.intent.unmet, ['missing.txt']);
+  assert.match(evidence.findings.join(' '), /stated transition not achieved/);
+  await cleanupRun(prepared.runDir);
+});
+
+test('the prover rejects a step set that does not replay', async () => {
+  const { repo, card } = await fixture();
+  const git = (args: string[]) => execFile('git', args, { cwd: repo });
+  await writeFile(path.join(repo, 'first.txt'), 'candidate\n');
+  await git(['add', '-A']);
+  const { stdout } = await git(['write-tree']);
+  const { origin, destination } = await transitionInputs(repo, card.repository.base_commit, stdout.trim());
+
+  const result = await diffops(
+    { claims: origin.claims, sources: origin.sources },
+    { claims: destination.claims, sources: destination.sources },
+  );
+  assert.equal(result.proof.reproduction.reproduced, true);
+
+  const tampered = result.steps.map(step => step.name === 'justifiednnvtn' && step.to
+    ? { ...step, to: { ...step.to, hash: `sha256:${'0'.repeat(64)}` } }
+    : step);
+  const replay = await reproduces(
+    { claims: origin.claims, sources: origin.sources },
+    { claims: destination.claims, sources: destination.sources },
+    tampered,
+  );
+  assert.equal(replay.reproduced, false);
+});
+
+test('the vendored diffops copy matches its recorded upstream digests', async () => {
+  const upstream = JSON.parse(await readFile(new URL('../vendor/diffops/UPSTREAM.json', import.meta.url), 'utf8'));
+  for (const [file, record] of Object.entries(upstream.files as Record<string, { sha256: string }>)) {
+    const bytes = await readFile(new URL(`../vendor/diffops/${file}`, import.meta.url));
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), record.sha256, `${file} does not match its pinned digest`);
+  }
 });
