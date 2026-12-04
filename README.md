@@ -169,6 +169,14 @@ npm start -- sonify --a before.bin --b after.bin --out sonified [--control-limit
 - `--out` defaults to `sonified/`.
 - `--control-limit` caps how many operations the control check replays. The default is 8; `0` checks none and a number at least as large as the operation count checks the whole transition.
 
+A pair of commits is read with the same hunk-level tree reader that produces the transition evidence, so the take and the recorded operation set are made of the same claims:
+
+```sh
+npm start -- sonify --repo . --from <base-rev> --to <candidate-rev> --out sonified
+```
+
+Both sides then carry every path in the union of the two trees, as the evidence does, and `input.a.name` / `input.b.name` are the revisions rather than file names.
+
 The command writes five 8 kHz, 16-bit mono WAVs and prints one JSON record:
 
 | take | contents |

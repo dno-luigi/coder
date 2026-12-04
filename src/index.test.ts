@@ -8,9 +8,9 @@ import { afterEach, test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { diffops, reproduces } from '../vendor/diffops/diffops.js';
 import { cleanupRun, prepareRun, type TaskCard, verifyRun } from './index.js';
-import { transitionInputs } from './transition.js';
+import { transition, transitionInputs } from './transition.js';
 import { readAttempts } from './attempts.js';
-import { readBytes, render, sonify, voiceOf, VOICE_SPACE } from './sonify.js';
+import { readBytes, render, sonify, sonifyCommits, voiceOf, VOICE_SPACE } from './sonify.js';
 import { digestContent } from './reader.js';
 
 const execFile = promisify(execFileCallback);
@@ -338,6 +338,29 @@ test('the control check reports how much of the transition it covered', async ()
   assert.ok(full.pulse.resolution.claims >= full.input.a.claims + full.input.b.claims);
   assert.match(full.pulse.resolution.note, /own voice/);
   assert.match(full.pulse.control.note, /changed the rendering/);
+});
+
+test('sonify reads a commit pair through the same tree reader as the evidence', async () => {
+  const { root, repo, card } = await fixture();
+  const git = (args: string[]) => execFile('git', args, { cwd: repo });
+  await writeFile(path.join(repo, 'first.txt'), 'base\nline two\n');
+  await git(['add', '-A']);
+  await git(['commit', '-qm', 'second']);
+  const from = card.repository.base_commit;
+  const to = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+
+  const expected = await transition(repo, from, to);
+  const result = await sonifyCommits(repo, from, to, path.join(root, 'sonified'), { controlLimit: 100 });
+
+  assert.equal(result.input.a.name, from);
+  assert.equal(result.input.b.name, to);
+  assert.equal(result.operations.count, expected.operations.length);
+  assert.deepEqual(result.operations.names, [...new Set(expected.operations.map(operation => operation.name))].sort());
+  assert.equal(result.proof.reproduced, expected.proof.reproduction.reproduced);
+  assert.equal(result.pulse.null_test.exact, true);
+  assert.equal(result.pulse.control.complete, true);
+  assert.equal(result.pulse.control.collisions, 0);
+  assert.equal(result.pulse.control.audible, result.pulse.control.total);
 });
 
 test('distinct claims are rendered through distinct voices', async () => {

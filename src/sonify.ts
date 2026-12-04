@@ -2,6 +2,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { diffops, replay, type Claim, type Step } from '../vendor/diffops/diffops.js';
 import { digestContent, type SnapshotSource } from './reader.js';
+import { transitionInputs } from './transition.js';
 
 // Sonified diffops: any input, one take per side, and a null test on the transition.
 //
@@ -71,12 +72,42 @@ const PHASE_STEPS = 65536;
 // pitch x timbre x phase, times whatever the span dictates for length.
 export const VOICE_SPACE = PITCH_STEPS * TIMBRE_PARTIALS.length * PHASE_STEPS;
 
-export type ByteInput = {
+// A side of the transition, whichever reader produced it: a file's blocks or a tree's hunks.
+// `size` is the content the side accounts for, in bytes, and the digest is derived from its
+// sources rather than from one blob, because a tree has many.
+export type SonifyInput = {
   name: string;
-  bytes: Buffer;
+  size: number;
   claims: Claim[];
   sources: SnapshotSource[];
 };
+
+function totalBytes(sources: SnapshotSource[]): number {
+  return sources.reduce((sum, source) => sum + (source.bytes ?? 0), 0);
+}
+
+// A single-source side keeps that source's digest; a tree is digested over its paths and their
+// digests, so two revisions of the same tree share a digest and two different trees do not.
+function sideDigest(side: SonifyInput): string {
+  const only = side.sources[0];
+  if (side.sources.length === 1) return only?.digest ?? '';
+  return digestContent(side.sources.map(source => `${source.id}\u0000${source.digest}`).join('\n'));
+}
+
+// The commit reader is the one that feeds the transition evidence: the same hunk-level claims
+// the verifier accounts its operations against. Reading commits through the same function is
+// what keeps the take and the evidence from disagreeing about what the change is made of.
+export async function readCommits(
+  cwd: string,
+  from: string,
+  to: string,
+): Promise<{ a: SonifyInput; b: SonifyInput }> {
+  const { origin, destination } = await transitionInputs(cwd, from, to);
+  return {
+    a: { name: from, size: totalBytes(origin.sources), claims: origin.claims, sources: origin.sources },
+    b: { name: to, size: totalBytes(destination.sources), claims: destination.claims, sources: destination.sources },
+  };
+}
 
 // Block boundaries are a power of two derived from the input length, so a small edit moves
 // the size at most one step and the earlier boundaries stay put. That is what keeps an
@@ -86,7 +117,7 @@ function blockSizeFor(length: number): number {
   return 1 << Math.ceil(Math.log2(target));
 }
 
-export function readBytes(name: string, bytes: Buffer): ByteInput {
+export function readBytes(name: string, bytes: Buffer): SonifyInput {
   // One subject, two states. Naming the source after the file would make comparing v1.txt
   // with v2.txt read as a relocation of every block, when it is one subject changing; the
   // filename belongs in the input metadata, not in the claim's identity.
@@ -106,7 +137,7 @@ export function readBytes(name: string, bytes: Buffer): ByteInput {
   }
   return {
     name,
-    bytes,
+    size: bytes.length,
     claims,
     sources: [{ id: source, name, unit: 'byte', bytes: bytes.length, digest: digestContent(bytes) }],
   };
@@ -396,15 +427,15 @@ export type SonifiedTransition = {
 };
 
 export async function sonify(
-  a: ByteInput,
-  b: ByteInput,
+  a: SonifyInput,
+  b: SonifyInput,
   outDir: string,
-  options: { controlLimit?: number } = {},
+  options: { controlLimit?: number; domain?: string; unit?: string } = {},
 ): Promise<SonifiedTransition> {
   const result = await diffops(
     { claims: a.claims, sources: a.sources },
     { claims: b.claims, sources: b.sources },
-    { domain: 'bytes', unit: 'block', limit: 400 },
+    { domain: options.domain ?? 'bytes', unit: options.unit ?? 'block', limit: 400 },
   );
 
   const signalA = render(a.claims);
@@ -491,8 +522,8 @@ export async function sonify(
   return {
     schema_version: 1,
     input: {
-      a: { name: a.name, bytes: a.bytes.length, claims: a.claims.length, digest: a.sources[0]?.digest ?? '' },
-      b: { name: b.name, bytes: b.bytes.length, claims: b.claims.length, digest: b.sources[0]?.digest ?? '' },
+      a: { name: a.name, bytes: a.size, claims: a.claims.length, digest: sideDigest(a) },
+      b: { name: b.name, bytes: b.size, claims: b.claims.length, digest: sideDigest(b) },
     },
     operations: {
       count: result.steps.filter(step => step.step !== 'keep').length,
@@ -527,4 +558,16 @@ export async function sonify(
     },
     limitation: 'The audio is a deterministic rendering of the claim set, not a recording: silence in the null test establishes that the replayed claims are the destination claims, and an audible control establishes that the dropped operation mattered. A silent control is reported as removable only when dropping the operation still reproduces the destination claims; if the destination changed and the rendering did not, the entry is marked as a collision and the resolution report says how crowded the voice space was. Neither establishes that no shorter operation set exists.',
   };
+}
+
+// The same measurement over two commits, read by the tree reader the evidence uses.
+export async function sonifyCommits(
+  cwd: string,
+  from: string,
+  to: string,
+  outDir: string,
+  options: { controlLimit?: number } = {},
+): Promise<SonifiedTransition> {
+  const { a, b } = await readCommits(cwd, from, to);
+  return sonify(a, b, outDir, { ...options, domain: 'code', unit: 'block' });
 }
