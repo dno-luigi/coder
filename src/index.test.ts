@@ -8,8 +8,10 @@ import { afterEach, test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { diffops, reproduces } from '../vendor/diffops/diffops.js';
 import { cleanupRun, prepareRun, type TaskCard, verifyRun } from './index.js';
-import { transitionInputs } from './transition.js';
+import { transition, transitionInputs } from './transition.js';
 import { readAttempts } from './attempts.js';
+import { readBytes, readCommits, render, sonify, sonifyCommits, voiceOf, VOICE_SPACE } from './sonify.js';
+import { digestContent } from './reader.js';
 
 const execFile = promisify(execFileCallback);
 const temporary: string[] = [];
@@ -265,6 +267,178 @@ test('prune sweeps refs that no attempt record names', async () => {
   await cleanupRun(prepared.runDir, { prune: true });
   await assert.rejects(git(['rev-parse', '--verify', orphan]));
   await assert.rejects(git(['rev-parse', '--verify', evidence.attempt.ref]));
+});
+
+test('identical inputs sonify to exact silence with no operations', async () => {
+  const { root } = await fixture();
+  const bytes = Buffer.from('lease\nrent 1200\nlate fee 5%\n');
+  const result = await sonify(readBytes('a.txt', bytes), readBytes('b.txt', bytes), path.join(root, 'sonified'));
+  assert.equal(result.operations.count, 0);
+  assert.equal(result.pulse.null_test.exact, true);
+  assert.equal(result.pulse.null_test.residual_dbfs, -240);
+  assert.equal(result.pulse.control.total, 0);
+  assert.equal(result.pulse.control.checked, 0);
+  assert.equal(result.pulse.control.complete, true);
+  const residual = await readFile(result.trnv.takes.residual);
+  assert.equal(residual.subarray(0, 4).toString(), 'RIFF');
+  assert.ok(residual.length > 44);
+});
+
+test('one edit is silent in the null test and audible in every control', async () => {
+  const { root } = await fixture();
+  const a = Buffer.from('lease\nrent 1200\nlate fee 5%\n');
+  const b = Buffer.from('lease\nrent 1250\nlate fee 5%\n');
+  const result = await sonify(readBytes('a.txt', a), readBytes('b.txt', b), path.join(root, 'sonified'));
+  assert.ok(result.operations.count > 0);
+  assert.equal(result.proof.reproduced, true);
+  assert.equal(result.pulse.null_test.exact, true);
+  assert.ok(result.pulse.control.total > 0);
+  assert.equal(result.pulse.control.checked, result.pulse.control.total);
+  assert.equal(result.pulse.control.complete, true);
+  assert.equal(result.pulse.control.audible, result.pulse.control.checked);
+  assert.equal(result.pulse.control.removable, 0);
+  assert.equal(result.pulse.control.collisions, 0);
+});
+
+test('binary input sonifies without being decoded as text', async () => {
+  const { root } = await fixture();
+  const a = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02, 0x03, 0x04]);
+  const b = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x09, 0x09, 0x09, 0x04]);
+  const result = await sonify(readBytes('img.png', a), readBytes('img.png', b), path.join(root, 'sonified'));
+  assert.ok(result.input.a.claims >= 1);
+  assert.equal(result.pulse.null_test.exact, true);
+});
+
+test('the control check reports how much of the transition it covered', async () => {
+  const { root } = await fixture();
+  const a = Buffer.alloc(1024);
+  for (let i = 0; i < a.length; i += 1) a[i] = i % 251;
+  // 64 bytes in front of the same content: every block shifts, so the transition is larger
+  // than the default control cap and the coverage has to be stated.
+  const b = Buffer.concat([Buffer.alloc(64, 200), a]);
+
+  const capped = await sonify(readBytes('a.bin', a), readBytes('b.bin', b), path.join(root, 'capped'));
+  assert.ok(capped.pulse.control.total > 8);
+  assert.equal(capped.pulse.control.cap, 8);
+  assert.equal(capped.pulse.control.checked, 8);
+  assert.equal(capped.pulse.control.complete, false);
+  assert.match(capped.pulse.control.note, /first 8 of \d+/);
+  assert.equal(capped.pulse.control.entries.length, capped.pulse.control.checked);
+
+  const full = await sonify(readBytes('a.bin', a), readBytes('b.bin', b), path.join(root, 'full'), { controlLimit: 400 });
+  assert.equal(full.pulse.control.checked, full.pulse.control.total);
+  assert.equal(full.pulse.control.complete, true);
+  assert.match(full.pulse.control.note, /all \d+ operation/);
+  // The wider voice space has to keep up with the transition: every operation is audible and
+  // no two claims share a voice, so a silent entry here would mean a removable step.
+  assert.equal(full.pulse.control.collisions, 0);
+  assert.equal(full.pulse.resolution.collisions, 0);
+  assert.equal(full.pulse.control.audible, full.pulse.control.total);
+  assert.equal(full.pulse.resolution.voices, VOICE_SPACE);
+  assert.ok(full.pulse.resolution.claims >= full.input.a.claims + full.input.b.claims);
+  assert.match(full.pulse.resolution.note, /own voice/);
+  assert.match(full.pulse.control.note, /changed the rendering/);
+});
+
+test('sonify reads a commit pair through the same tree reader as the evidence', async () => {
+  const { root, repo, card } = await fixture();
+  const git = (args: string[]) => execFile('git', args, { cwd: repo });
+  await writeFile(path.join(repo, 'first.txt'), 'base\nline two\n');
+  await git(['add', '-A']);
+  await git(['commit', '-qm', 'second']);
+  const from = card.repository.base_commit;
+  const to = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+
+  const expected = await transition(repo, from, to);
+  const result = await sonifyCommits(repo, from, to, path.join(root, 'sonified'), { controlLimit: 100 });
+
+  assert.equal(result.input.a.name, from);
+  assert.equal(result.input.b.name, to);
+  assert.equal(result.operations.count, expected.operations.length);
+  assert.deepEqual(result.operations.names, [...new Set(expected.operations.map(operation => operation.name))].sort());
+  assert.equal(result.proof.reproduced, expected.proof.reproduction.reproduced);
+  assert.equal(result.pulse.null_test.exact, true);
+  assert.equal(result.pulse.control.complete, true);
+  assert.equal(result.pulse.control.collisions, 0);
+  assert.equal(result.pulse.control.audible, result.pulse.control.total);
+  assert.deepEqual(result.segmentation?.hash_disagreement, []);
+  assert.deepEqual(result.segmentation?.tiling_gap, []);
+  assert.deepEqual(result.segmentation?.span_outside_file, []);
+});
+
+test('spans are byte offsets, so a non-ASCII file is still byte-exact', async () => {
+  const { root, repo, card } = await fixture();
+  const git = (args: string[]) => execFile('git', args, { cwd: repo });
+  // Six bytes of multi-byte characters in a nine-byte file: character offsets would end the
+  // last claim short of the file's own length, and the take read from the tree would say so.
+  const content = 'base — dash €\n';
+  await writeFile(path.join(repo, 'first.txt'), content);
+  await git(['add', '-A']);
+  await git(['commit', '-qm', 'unicode']);
+  const from = card.repository.base_commit;
+  const to = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+
+  const result = await sonifyCommits(repo, from, to, path.join(root, 'sonified'), { controlLimit: 100 });
+  assert.equal(result.input.b.bytes, Buffer.byteLength(content));
+  assert.deepEqual(result.segmentation?.span_outside_file, []);
+  assert.deepEqual(result.segmentation?.tiling_gap, []);
+  assert.deepEqual(result.segmentation?.hash_disagreement, []);
+  assert.equal(result.pulse.null_test.exact, true);
+  assert.equal(result.pulse.null_test.residual_dbfs, -240);
+});
+
+test('the destination take comes from the tree, so a changed byte is audible', async () => {
+  const { root, repo, card } = await fixture();
+  const git = (args: string[]) => execFile('git', args, { cwd: repo });
+  await writeFile(path.join(repo, 'first.txt'), 'base\nline two\n');
+  await git(['add', '-A']);
+  await git(['commit', '-qm', 'second']);
+  const from = card.repository.base_commit;
+  const to = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+  const { a, b, renderB } = await readCommits(repo, from, to);
+
+  // The proof still runs on the reader's claims; only the take is tampered with, standing in
+  // for a tree that does not hold the bytes the spans point at. The null test has to notice,
+  // which it could not do while the take was rendered from those same claims.
+  const tampered = {
+    ...renderB,
+    claims: renderB.claims.map((claim, index) => index === 0 ? { ...claim, hash: digestContent('not the bytes at that span') } : claim),
+  };
+  const result = await sonify(a, b, path.join(root, 'sonified'), { domain: 'code', unit: 'block', renderAgainst: tampered });
+  assert.equal(result.pulse.null_test.exact, false);
+  assert.ok(result.pulse.null_test.residual_rms > 0);
+});
+
+test('distinct claims are rendered through distinct voices', async () => {
+  // 400 claims is the size of transition that used to squeeze five operations onto pitches
+  // another operation already held: fifteen tones could not tell them apart.
+  const claims = Array.from({ length: 400 }, (_, index) => ({
+    source: 'bytes:subject',
+    start: index * 64,
+    end: (index + 1) * 64,
+    kind: 'bytes',
+    hash: digestContent(Buffer.from(`distinct-claim-${index}`)),
+    path: [],
+  }));
+  const voices = new Map(claims.map(claim => [voiceOf(claim).key, claim.hash]));
+  assert.equal(claims.length, 400);
+  assert.equal(voices.size, claims.length);
+
+  // Distinct voice keys are the intent; distinct samples are the property that matters. Any
+  // pair of these subtracts to a non-zero residual, so dropping one for the other is heard.
+  const signals = claims.slice(0, 40).map(claim => render([claim]));
+  for (let i = 0; i < signals.length; i += 1) {
+    for (let j = i + 1; j < signals.length; j += 1) {
+      const a = signals[i] ?? new Float64Array();
+      const b = signals[j] ?? new Float64Array();
+      let difference = 0;
+      for (let k = 0; k < Math.max(a.length, b.length); k += 1) {
+        difference = Math.max(difference, Math.abs((a[k] ?? 0) - (b[k] ?? 0)));
+        if (difference > 0) break;
+      }
+      assert.ok(difference > 0, `claims ${i} and ${j} render to the same samples`);
+    }
+  }
 });
 
 test('the vendored diffops copy matches its recorded upstream digests', async () => {

@@ -7,6 +7,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "tsx --test src/*.test.ts",
+    "sweep": "tsx src/sweep.ts",
     "start": "tsx src/cli.ts"
   },
   "devDependencies": {
